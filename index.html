@@ -9846,10 +9846,22 @@ function buildTopbar(s){
     ]),
     el("div",{class:"topbar-actions"},[
       canEdit(s) ? el("button",{class:"btn", onclick:function(){ duplicateStudent(s); }},["⎘ 다음 시험대비로 복제"]) : el("span",{},[""]),
+      canEdit(s) ? el("button",{class:"btn", title:"휴회 중인 학생으로 표시합니다. 리포트는 지워지지 않습니다.", onclick:function(){ axTogglePause(s); }},[s.meta.paused ? "▶ 휴회 해제" : "⏸ 휴회"]) : el("span",{},[""]),
       canDelete(s) ? el("button",{class:"btn btn-danger", onclick:function(){ removeStudent(s); }},["🗑 삭제"]) : el("span",{},[""]),
-      el("button",{class:"btn btn-primary", onclick:function(){ openPreview(s); }},["📄 학부모 발송본 보기"])
+      el("button",{class:"btn btn-primary", onclick:function(){ openPreview(s); }},["📄 학부모 발송본 보기"]),
+      s.meta.paused ? el("span",{style:"align-self:center;font-size:13px;font-weight:700;color:#8A6514;background:#FBF3DC;border:1px solid #E3D09A;border-radius:14px;padding:3px 12px"},["휴회 중" + (s.meta.pausedAt ? " · " + String(s.meta.pausedAt).slice(5).replace("-", "/") + "부터" : "")]) : el("span",{},[""])
     ])
   ]);
+}
+/* 휴회 표시 : 리포트는 그대로 두고 "휴회 중"으로만 표시합니다 (삭제와 다릅니다). 다시 누르면 풀립니다. */
+function axTogglePause(s){
+  if(!canEdit(s)){ toast("본인 담당 학생 리포트만 바꿀 수 있습니다"); return; }
+  var on = !s.meta.paused;
+  if(on && !confirm(studentLabel(s) + " 학생을 '휴회 중'으로 표시할까요?\n\n리포트는 지워지지 않고 그대로 남습니다. 다시 누르면 풀립니다.")) return;
+  s.meta.paused = on;
+  if(on){ var d = new Date(); s.meta.pausedAt = d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2); } else delete s.meta.pausedAt;
+  markDirty(s); renderAll();
+  toast(studentLabel(s) + (on ? " · 휴회 중으로 표시했습니다" : " · 휴회 표시를 풀었습니다"));
 }
 /* 이름·학교를 고칠 때 : 학생 칸만 바로 갱신 */
 function syncTopbar(){
