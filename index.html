@@ -9846,22 +9846,17 @@ function buildTopbar(s){
     ]),
     el("div",{class:"topbar-actions"},[
       canEdit(s) ? el("button",{class:"btn", onclick:function(){ duplicateStudent(s); }},["⎘ 다음 시험대비로 복제"]) : el("span",{},[""]),
-      canEdit(s) ? el("button",{class:"btn", title:"휴회 중인 학생으로 표시합니다. 리포트는 지워지지 않습니다.", onclick:function(){ axTogglePause(s); }},[s.meta.paused ? "▶ 휴회 해제" : "⏸ 휴회"]) : el("span",{},[""]),
+      canEdit(s) ? el("button",{class:"btn", title:"휴회 중인 학생으로 표시합니다. 리포트는 지워지지 않습니다.", onclick:function(){ axTogglePause(s); }},[s.meta.paused ? "⏸ 휴회 중 (고치기 · 해제)" : "⏸ 휴회"]) : el("span",{},[""]),
       canDelete(s) ? el("button",{class:"btn btn-danger", onclick:function(){ removeStudent(s); }},["🗑 삭제"]) : el("span",{},[""]),
       el("button",{class:"btn btn-primary", onclick:function(){ openPreview(s); }},["📄 학부모 발송본 보기"]),
-      s.meta.paused ? el("span",{style:"align-self:center;font-size:13px;font-weight:700;color:#8A6514;background:#FBF3DC;border:1px solid #E3D09A;border-radius:14px;padding:3px 12px"},["휴회 중" + (s.meta.pausedAt ? " · " + String(s.meta.pausedAt).slice(5).replace("-", "/") + "부터" : "")]) : el("span",{},[""])
+      s.meta.paused ? el("span",{style:"align-self:center;font-size:13px;font-weight:700;color:#8A6514;background:#FBF3DC;border:1px solid #E3D09A;border-radius:14px;padding:3px 12px"},["휴회 중" + (s.meta.pausedAt ? " · " + String(s.meta.pausedAt).slice(5).replace("-", "/") + "부터" : "") + (s.meta.pausedTo ? " (복귀 예정 " + String(s.meta.pausedTo).slice(5).replace("-", "/") + ")" : "")]) : el("span",{},[""])
     ])
   ]);
 }
 /* 휴회 표시 : 리포트는 그대로 두고 "휴회 중"으로만 표시합니다 (삭제와 다릅니다). 다시 누르면 풀립니다. */
 function axTogglePause(s){
   if(!canEdit(s)){ toast("본인 담당 학생 리포트만 바꿀 수 있습니다"); return; }
-  var on = !s.meta.paused;
-  if(on && !confirm(studentLabel(s) + " 학생을 '휴회 중'으로 표시할까요?\n\n리포트는 지워지지 않고 그대로 남습니다. 다시 누르면 풀립니다.")) return;
-  s.meta.paused = on;
-  if(on){ var d = new Date(); s.meta.pausedAt = d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2); } else delete s.meta.pausedAt;
-  markDirty(s); renderAll();
-  toast(studentLabel(s) + (on ? " · 휴회 중으로 표시했습니다" : " · 휴회 표시를 풀었습니다"));
+  axPauseDialog(s);
 }
 /* 이름·학교를 고칠 때 : 학생 칸만 바로 갱신 */
 function syncTopbar(){
@@ -11373,6 +11368,387 @@ function hubOpenFromHash(){
   })();
 }
 window.addEventListener("hashchange", hubOpenFromHash);
+
+
+/* ============================================================
+   주말 모의고사 탭 (2026-12 추가)
+   · 회차 설정(원장) → 일정 · 참석(담당T · 매니저=상담실, 목요일까지) → 결과 입력(그 주차 담당T · 원장)
+   · 여기에 입력한 회차는 구글시트 기록 대신 이 값을 주간보고서에 씁니다. 입력이 없는 회차는 전처럼 시트 값을 씁니다.
+   · 저장 위치 : mockweek/{시험} (회차 설정) · mockweek/{시험}__{회차} (참석 · 결과)
+   ============================================================ */
+var mw = { exam:"", meta:null, rows:{}, unsub:null, tab:"att", sel:null, err:"", open:false, sug:[], q:"", loaded:false };
+var MW_LOCAL = "wr_mockweek_v1";
+function mwExam(){ var k = ""; try{ k = cxExamOf(cxToday()); }catch(e){} return k; }
+function mwPre(){ return /기말$/.test(mw.exam) ? "기말" : ""; }
+function mwShared(){ return !!sharedDb && !isOffline(); }
+function mwAddDays(iso, n){ var d = cxParse(iso); d.setDate(d.getDate() + n); return cxIso(d); }
+function mwMd(iso){ if(!iso) return ""; var p = iso.split("-"); return (+p[1]) + "/" + (+p[2]); }
+function mwRounds(){ return ((mw && mw.meta && mw.meta.rounds) || []).slice().sort(function(a,b){ return String(a.start).localeCompare(String(b.start)); }); }
+function mwRound(no){ return mwRounds().filter(function(r){ return String(r.no) === String(no); })[0] || null; }
+function mwRowsOf(no){ var o = (mw && mw.rows[String(no)]) || {}; return Object.keys(o).map(function(id){ return Object.assign({id:id}, o[id]); }).filter(function(r){ return r && r.n && !r.del; }); }
+function mwLabel(r, i){ return (i + 1) + "주차"; }
+function mwDeadline(r){ return r && r.start ? mwAddDays(r.start, -2) : ""; }     /* 그 주 목요일 */
+/* 참석 일정 : 원장은 언제나, 담당T · 매니저(상담실)는 목요일까지 */
+function mwCanAtt(r){ if(isAdmin()) return true; if(!isAuthorized() || !r) return false; return cxToday() <= mwDeadline(r); }
+/* 결과(출결 · 점수 · 오답 정리) : 원장 + 그 주차 담당 선생님. 요일 잠금 없음 */
+function mwCanRes(r){
+  if(isAdmin()) return true; if(!r) return false;
+  var map = (state.settings && state.settings.teacherEmails) || {}, me = myEmail();
+  return (r.teachers || []).some(function(n){ return normEmail(map[n]) === me && !!me; });
+}
+function mwSubscribe(){
+  mwUnsub(); mw.exam = mwExam(); mw.meta = null; mw.rows = {}; mw.err = ""; mw.loaded = false;
+  if(!mwShared()){
+    try{ var o = JSON.parse(localStorage.getItem(MW_LOCAL) || "{}")[mw.exam] || {}; mw.meta = o.meta || null; mw.rows = o.rows || {}; }catch(e){}
+    mw.loaded = true; mwChanged(); return;
+  }
+  try{
+    mw.unsub = sharedDb.collection("mockweek").where("exam", "==", mw.exam).onSnapshot(function(snap){
+      var meta = null, rows = {};
+      snap.forEach(function(d){ var x = d.data() || {}; if(x.kind === "meta") meta = x; else if(x.kind === "round") rows[String(x.no)] = x.rows || {}; });
+      mw.meta = meta; mw.rows = rows; mw.err = ""; mw.loaded = true; mwChanged();
+    }, function(e){ mw.err = (e && e.code) || "error"; mw.loaded = true; console.warn("mockweek", e && e.code); mwChanged(); });
+  }catch(e){ console.warn(e); }
+}
+function mwUnsub(){ try{ if(mw.unsub) mw.unsub(); }catch(e){} mw.unsub = null; }
+function mwSaveLocal(){ try{ var all = JSON.parse(localStorage.getItem(MW_LOCAL) || "{}"); all[mw.exam] = {meta:mw.meta, rows:mw.rows}; localStorage.setItem(MW_LOCAL, JSON.stringify(all)); }catch(e){} }
+var mwTimer = null;
+function mwChanged(){
+  clearTimeout(mwTimer);
+  mwTimer = setTimeout(function(){
+    if(mw.open){ var a = document.activeElement; if(!(a && a.closest && a.closest("#mwBody") && /INPUT|TEXTAREA/.test(a.tagName))) mwRender(); }
+    else if(!editorHasFocus() && !isAxImportOpen()) renderMain();
+  }, 200);
+}
+function mwFail(e){ console.error(e); toast(/permission/.test((e && e.code) || "") ? "저장하지 못했습니다 · Firestore 규칙에 mockweek 칸이 아직 없습니다" : "저장하지 못했습니다"); }
+function mwWriteMeta(rounds){
+  mw.meta = {exam:mw.exam, kind:"meta", rounds:rounds, updatedAt:Date.now(), updatedByEmail:myEmail() || ""};
+  if(!mwShared()){ mwSaveLocal(); mwChanged(); return Promise.resolve(); }
+  return sharedDb.doc("mockweek/" + mw.exam).set(mw.meta).catch(mwFail);
+}
+/* 한 학생 줄의 일부 칸만 고칩니다 (다른 사람이 같은 회차의 다른 줄을 고쳐도 서로 덮어쓰지 않습니다) */
+function mwPatch(no, id, patch){
+  no = String(no);
+  var cur = (mw.rows[no] = mw.rows[no] || {}); cur[id] = Object.assign({}, cur[id] || {}, patch);
+  if(!mwShared()){ mwSaveLocal(); mwChanged(); return Promise.resolve(); }
+  var body = {exam:mw.exam, kind:"round", no:no, rows:{}}; body.rows[id] = patch;
+  return sharedDb.doc("mockweek/" + mw.exam + "__" + no).set(body, {merge:true}).catch(mwFail);
+}
+function mwStamp(p, res){ var who = cxMyName(), t = Date.now(); if(res){ p.rby = who; p.rat = t; } else { p.by = who; p.at = t; } return p; }
+
+/* ---------- 주간보고서가 읽는 값 : 앱 입력 회차는 앱 값, 나머지는 시트 값 ---------- */
+function mwEff(){
+  var base = ax.mock, rs = mwRounds();
+  if(!rs.length) return base;
+  var used = {}, recs = [], rounds = [];
+  rs.forEach(function(r){
+    var L = mwRowsOf(r.no); if(!L.length) return;
+    used[String(r.no)] = 1; rounds.push({no:r.no, start:r.start, label:r.label || ""});
+    L.forEach(function(x){
+      if(x.att === "N") return;
+      var a = (x.a === "" || x.a == null) ? null : +x.a, b = (x.b === "" || x.b == null) ? null : +x.b;
+      if(a == null && b == null) return; if(isNaN(a)) a = null; if(isNaN(b)) b = null;
+      var d = x.d || ((x.days && !x.days.sat && x.days.sun) ? mwAddDays(r.start, 1) : r.start);
+      recs.push({r:r.no, d:d, n:x.n, sc:x.sc || "", g:x.g || "", a:a, b:b});
+    });
+  });
+  if(!rounds.length) return base;
+  return {
+    rounds: ((base && base.rounds) || []).filter(function(x){ return !used[String(x.no)]; }).concat(rounds),
+    recs: ((base && base.recs) || []).filter(function(x){ return !used[String(x.r)]; }).concat(recs),
+    updatedAt: base && base.updatedAt
+  };
+}
+function axMockSlots(s){
+  var out = {}, M = mwEff();
+  if(!M || !Array.isArray(M.recs) || !axWeeks(s)) return out;
+  var rStart = {};
+  (M.rounds || []).forEach(function(rd){ if(rd && rd.start) rStart[rd.no] = rd.start; });
+  M.recs.forEach(function(r){
+    if(!axSameStudent(s, r.n, r.g, r.sc)) return;
+    var byRound = /^기말\d+$/.test(String(r.r)) && rStart[r.r];
+    var w = byRound ? axWeekOfDate(s, rStart[r.r]) : 0;
+    if(!w) w = axWeekOfDate(s, r.d);
+    if(!w) return;
+    [[1, r.a], [2, r.b]].forEach(function(p){
+      if(p[1] == null) return;
+      var k = w + "-" + p[0], prev = out[k];
+      if(prev && prev.date > r.d) return;
+      out[k] = {score:Math.round(p[1] * 10) / 10, date:r.d, round:r.r, grade:r.g, paper:p[0]};
+    });
+  });
+  return out;
+}
+function axMockStat(round, paper, grade){
+  var M = mwEff();
+  if(!M || !Array.isArray(M.recs) || !round) return null;
+  var v = [];
+  M.recs.forEach(function(r){
+    if(r.r !== round) return;
+    if(grade && r.g && r.g !== grade) return;
+    var x = paper === 1 ? r.a : r.b;
+    if(x != null) v.push(x);
+  });
+  if(!v.length) return null;
+  return {avg: v.reduce(function(a,b){ return a+b; }, 0) / v.length, count: v.length};
+}
+function axRoundOfWeek(s, w){
+  var M = mwEff();
+  if(!M || !Array.isArray(M.rounds)) return 0;
+  var hit = 0;
+  M.rounds.forEach(function(rd){ if(!hit && axWeekOfDate(s, rd.start) === w) hit = rd.no; });
+  return hit;
+}
+
+/* ---------- 화면 ---------- */
+function mwEnsureDom(){
+  if($("#mwVeil")) return;
+  var st = document.createElement("style");
+  st.textContent = "#mwVeil .modal{max-width:1240px;width:96vw}#mwBody{padding:16px 18px 22px}"
+    + ".mw-tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}.mw-wk{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}"
+    + ".mw-wk button{font:inherit;font-size:12px;line-height:1.35;padding:5px 11px;border-radius:10px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);cursor:pointer;text-align:center}.mw-wk button.on{background:#0A4844;color:#F2D16B;border-color:#0A4844;font-weight:700}"
+    + ".mw-box{background:var(--surface-2);border:1px dashed var(--line);border-radius:10px;padding:8px 12px;font-size:12.5px;margin-bottom:12px;display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center;position:relative}.mw-box.warn{background:#FBF6E6;border-color:#E3D09A;color:#5b4a14}.mw-box.lock{background:#FCEDE6;border-color:#E9B9A4;color:#8f3414}"
+    + ".mw-t{border-collapse:collapse;width:100%;font-size:13px}.mw-t th{background:var(--surface-2);font-weight:700;padding:7px 6px;border-bottom:1px solid var(--line);text-align:center;white-space:nowrap}.mw-t td{padding:6px;border-bottom:1px solid var(--line);text-align:center;vertical-align:middle}.mw-t td.l{text-align:left}.mw-t td.l b{display:block}.mw-t td.l small{color:var(--ink-muted,#888)}"
+    + ".mw-chip{font:inherit;display:inline-block;min-width:34px;padding:3px 9px;border-radius:12px;font-size:12px;font-weight:700;border:1px solid var(--line);color:var(--ink-muted,#789);background:transparent;margin:1px;cursor:pointer}.mw-chip.on{background:#0A4844;color:#fff;border-color:#0A4844}.mw-chip.oth.on{background:#7A5C14;border-color:#7A5C14}.mw-chip.no.on{background:#c94436;border-color:#c94436;color:#fff}.mw-chip.g.on{background:#FBF6E6;color:#7A5C14;border-color:#E3D09A}.mw-chip[disabled]{cursor:default;opacity:.75}"
+    + ".mw-in{font:inherit;width:58px;border:1px solid var(--line);border-radius:8px;padding:4px 2px;text-align:center;font-weight:700;background:var(--surface,#fff);color:var(--ink)}.mw-in.w{border-color:#D9531E}.mw-memo{font:inherit;font-size:12.5px;width:100%;min-width:120px;border:1px solid var(--line);border-radius:8px;padding:4px 8px;background:var(--surface,#fff);color:var(--ink)}"
+    + ".mw-sum{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px}.mw-sum div{background:var(--surface-2);border:1px solid var(--line);border-top:3px solid #B8925A;border-radius:10px;padding:8px 10px}.mw-sum b{display:block;font-size:18px}.mw-sum small{font-size:11.5px;color:var(--ink-muted,#888)}"
+    + ".mw-sug{position:absolute;left:84px;top:40px;z-index:5;background:var(--surface,#fff);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.14);min-width:320px;max-height:260px;overflow:auto}.mw-sug button{font:inherit;display:block;width:100%;text-align:left;padding:7px 12px;border:0;background:transparent;color:var(--ink);cursor:pointer;font-size:13px}.mw-sug button:hover{background:var(--surface-2)}"
+    + ".mw-note{font-size:12px;color:var(--ink-muted,#777);margin-top:10px;line-height:1.6}.mw-ro{color:var(--ink-muted,#888);font-size:12.5px;text-align:left}.mw-x{font:inherit;border:0;background:transparent;color:var(--ink-muted,#999);cursor:pointer;font-size:14px}"
+    + "@media(max-width:760px){.mw-sum{grid-template-columns:1fr 1fr}.mw-t{font-size:12px}}";
+  document.head.appendChild(st);
+  var v = el("div",{class:"modal-veil", id:"mwVeil"},[ el("div",{class:"modal manage-modal"},[
+    el("div",{class:"modal-bar"},[ el("span",{class:"modal-bar-title"},["📝 주말 모의고사"]), el("button",{class:"btn btn-ghost btn-sm", onclick:mwClose},["닫기 ✕"]) ]),
+    el("div",{class:"manage-body", id:"mwBody"},[]) ]) ]);
+  document.body.appendChild(v);
+}
+function mwOpen(){ mwEnsureDom(); if(!mw.loaded && !mw.unsub) mwSubscribe(); mw.open = true; $("#mwVeil").classList.add("open"); mwRender(); }
+function mwClose(){ mw.open = false; $("#mwVeil").classList.remove("open"); renderMain(); }
+function mwPickDefault(){
+  var rs = mwRounds(), t = cxToday(); if(!rs.length){ mw.sel = null; return; }
+  if(mw.sel != null && mwRound(mw.sel)) return;
+  var up = rs.filter(function(r){ return mwAddDays(r.start, 1) >= t; })[0];
+  mw.sel = (up || rs[rs.length - 1]).no;
+}
+function mwExamDates(sc, g){
+  var gn = cxGradeNum(g), ns = cxNormSchool(sc), hit = null;
+  Object.keys(cal.items || {}).forEach(function(id){
+    var it = cal.items[id]; if(!it || it.type !== "exam" || !it.start) return;
+    if(it.exam && it.exam !== mw.exam) return;
+    if(cxNormSchool(it.school) !== ns) return;
+    if(gn && Array.isArray(it.grades) && it.grades.length && it.grades.map(Number).indexOf(gn) < 0) return;
+    if(!hit || it.start > hit.start) hit = it;
+  });
+  return hit ? (mwMd(hit.start) + (hit.end && hit.end !== hit.start ? "~" + mwMd(hit.end) : "") + (hit.tentative ? " (예정)" : "")) : "";
+}
+function mwChip(txt, on, cls, can, fn){ return el("button",{class:"mw-chip" + (cls ? " " + cls : "") + (on ? " on" : ""), type:"button", disabled: can ? null : "disabled", onclick: can ? fn : null},[txt]); }
+function mwRender(){
+  var body = $("#mwBody"); if(!body) return;
+  var keep = body.scrollTop; body.innerHTML = "";
+  mwPickDefault();
+  var rs = mwRounds(), r = mw.sel != null ? mwRound(mw.sel) : null;
+  body.appendChild(el("div",{style:"display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin-bottom:10px"},[ el("b",{style:"font-size:17px"},[cxExamLabel(mw.exam) + "대비"]),
+    el("span",{class:"mw-note", style:"margin:0"},[mwShared() ? "여기에 입력한 회차는 구글시트 대신 이 값을 주간보고서에 씁니다" : "이 기기에만 저장되는 모드입니다"]) ]));
+  if(mw.err) body.appendChild(el("div",{class:"mw-box lock"},[/permission/.test(mw.err) ? "Firestore 규칙에 mockweek 칸이 아직 없어 읽지 못했습니다. 적용안내의 규칙을 게시해 주세요." : "읽지 못했습니다 (" + mw.err + ")"]));
+  var tabs = el("div",{class:"mw-tabs"});
+  [["att","일정 · 참석"],["res","결과 입력"]].concat(isAdmin() ? [["set","회차 설정 (원장)"]] : []).forEach(function(t){
+    tabs.appendChild(el("button",{class:"pick-btn" + (mw.tab === t[0] ? " on" : ""), onclick:function(){ mw.tab = t[0]; mw.sug = []; mwRender(); }},[t[1]])); });
+  body.appendChild(tabs);
+  if(mw.tab === "set" && isAdmin()){ mwRenderSet(body); body.scrollTop = keep; return; }
+  if(!rs.length){ body.appendChild(el("div",{class:"mw-box"},[isAdmin() ? "아직 회차가 없습니다. [회차 설정]에서 회차를 만들거나 구글시트 기록을 가져와 주세요." : "아직 회차가 정해지지 않았습니다. 원장님이 회차를 만들면 여기에 나옵니다."])); return; }
+  var wk = el("div",{class:"mw-wk"});
+  rs.forEach(function(x, i){ wk.appendChild(el("button",{class:String(x.no) === String(mw.sel) ? "on" : "", onclick:function(){ mw.sel = x.no; mw.sug = []; mwRender(); }, html: mwLabel(x, i) + "<br>" + mwMd(x.start) + "·" + mwMd(mwAddDays(x.start, 1)).split("/")[1]})); });
+  body.appendChild(wk);
+  if(mw.tab === "att") mwRenderAtt(body, r); else mwRenderRes(body, r);
+  body.scrollTop = keep;
+}
+function mwRenderAtt(body, r){
+  var can = mwCanAtt(r), dl = mwDeadline(r), L = mwRowsOf(r.no).sort(function(a,b){ return String(a.g).localeCompare(String(b.g)) || String(a.n).localeCompare(String(b.n), "ko"); });
+  body.appendChild(el("div",{class:"mw-box" + (can && !isAdmin() ? " warn" : !can ? " lock" : " warn")},[
+    el("b",{},["참석자 작성 기한: " + cxMdw(dl) + "까지"]),
+    el("span",{},[r.time ? mwMd(r.start) + "(토) · " + mwMd(mwAddDays(r.start, 1)) + "(일) " + r.time : ""]), el("span",{},[r.scope ? "범위: " + r.scope : ""]),
+    el("span",{},[can ? (isAdmin() ? (cxToday() > dl ? "기한이 지났습니다 · 지금은 원장님만 고칠 수 있습니다" : "담당 선생님 · 상담실은 목요일까지 고칩니다") : "금 · 토 · 일은 원장님만 고칩니다") : "마감됨 · 변경은 원장님께 말씀해 주세요"]) ]));
+  if(can){
+    var box = el("div",{class:"mw-box"}), inp = el("input",{class:"mw-memo", style:"width:190px;min-width:0", type:"text", id:"mwAdd", placeholder:"학생 이름 입력…", autocomplete:"off", value:mw.q || ""});
+    inp.addEventListener("input", function(){ mw.q = inp.value; mwSuggest(r, box); });
+    inp.addEventListener("keydown", function(e){ if(e.key === "Enter"){ e.preventDefault(); var s0 = mwFind(r, inp.value)[0]; if(s0) mwAdd(r, s0); else if(inp.value.trim()) toast("명부에서 찾지 못했습니다 · 학생 명부에 먼저 등록해 주세요"); } });
+    box.appendChild(el("b",{},["학생 추가"])); box.appendChild(inp);
+    box.appendChild(el("span",{class:"mw-note", style:"margin:0"},["이름을 치면 명부에서 학교 · 학년 · 담당T · 시험일이 자동으로 채워집니다"]));
+    body.appendChild(box);
+  }
+  var t = el("table",{class:"mw-t"}), c = {sat:0, sun:0, oth:0, none:0};
+  t.appendChild(el("tr",{},[ el("th",{style:"text-align:left"},["학생"]), el("th",{},["학교 · 학년"]), el("th",{},["담당T"]), el("th",{},["시험일"]), el("th",{},["참석 요일"]), el("th",{style:"text-align:left"},["메모 (특이사항)"]), el("th",{},[""]) ]));
+  L.forEach(function(x){
+    var d = x.days || {}; if(d.sat) c.sat++; if(d.sun) c.sun++; if(d.oth) c.oth++; if(!d.sat && !d.sun && !d.oth) c.none++;
+    function tog(k){ return function(){ var nd = Object.assign({}, d); nd[k] = !nd[k]; mwPatch(r.no, x.id, mwStamp({days:nd})); mwRender(); }; }
+    var memo = el("input",{class:"mw-memo", type:"text", value:x.memo || "", placeholder: d.oth ? "응시할 날짜 · 시간을 적어 주세요" : "", disabled: can ? null : "disabled"});
+    memo.addEventListener("change", function(){ mwPatch(r.no, x.id, mwStamp({memo:memo.value.trim()})); });
+    t.appendChild(el("tr",{},[
+      el("td",{class:"l"},[ el("b",{},[x.n]) ]), el("td",{},[[x.sc, x.g].filter(Boolean).join(" ")]), el("td",{},[x.t || ""]), el("td",{},[mwExamDates(x.sc, x.g) || "—"]),
+      el("td",{style:"white-space:nowrap"},[ mwChip("토", d.sat, "", can, tog("sat")), mwChip("일", d.sun, "", can, tog("sun")), mwChip("다른 날", d.oth, "oth", can, tog("oth")) ]),
+      el("td",{class:"l", title: x.by ? x.by + " · " + new Date(x.at || 0).toLocaleString("ko-KR") : ""},[ memo, (!d.sat && !d.sun && !d.oth) ? el("small",{style:"color:#D9531E"},["요일 미정"]) : null ]),
+      el("td",{},[ can ? el("button",{class:"mw-x", title:"명단에서 빼기", onclick:function(){ if((x.a != null && x.a !== "") || (x.b != null && x.b !== "")){ toast("점수가 입력된 학생은 뺄 수 없습니다"); return; } if(!confirm(x.n + " 학생을 이 주차 명단에서 뺄까요?")) return; mwPatch(r.no, x.id, mwStamp({del:true})); mwRender(); }},["✕"]) : null ])
+    ]));
+  });
+  if(!L.length) t.appendChild(el("tr",{},[ el("td",{colspan:"7", class:"mw-ro", style:"text-align:center;padding:18px"},["아직 참석자가 없습니다"]) ]));
+  body.appendChild(t);
+  body.appendChild(el("div",{class:"mw-note", html:"합계: <b>토 " + c.sat + "명 · 일 " + c.sun + "명 · 다른 날 " + c.oth + "명 · 요일 미정 " + c.none + "명</b> (전체 " + L.length + "명)<br>· 요일을 누르면 바로 저장되고, 그 학생이 [결과 입력]에 자동으로 생깁니다.<br>· 주말에 못 보고 다른 날 응시하는 학생은 [다른 날]을 누르고 메모에 일정을 적어 주세요. 메모는 결과 입력에도 보입니다."}));
+}
+function mwFind(r, q){
+  q = axNormName(q || ""); if(!q) return [];
+  var have = {}; mwRowsOf(r.no).forEach(function(x){ have[axNormName(x.n) + "|" + (x.g || "") + "|" + cxNormSchool(x.sc)] = 1; });
+  return ensureRoster().filter(function(s){ return s && s.name && s.active !== false && axNormName(s.name).indexOf(q) > -1 && !have[axNormName(s.name) + "|" + (s.grade || "") + "|" + cxNormSchool(s.school)]; })
+    .sort(function(a,b){ return (axNormName(a.name).indexOf(q) - axNormName(b.name).indexOf(q)) || a.name.localeCompare(b.name, "ko"); }).slice(0, 8);
+}
+function mwSuggest(r, box){
+  var old = box.querySelector(".mw-sug"); if(old) old.remove();
+  var L = mwFind(r, mw.q); if(!L.length) return;
+  var s = el("div",{class:"mw-sug"});
+  L.forEach(function(x){ s.appendChild(el("button",{type:"button", onclick:function(){ mwAdd(r, x); }},[x.name + "  ·  " + [x.school, x.grade].filter(Boolean).join(" ") + (x.teacher ? "  ·  " + x.teacher : "") + (mwExamDates(x.school, x.grade) ? "  ·  시험 " + mwExamDates(x.school, x.grade) : "")])); });
+  box.appendChild(s);
+}
+function mwAdd(r, s){
+  mwPatch(r.no, cxNewId("mw"), mwStamp({n:s.name, sc:s.school || "", g:s.grade || "", t:s.teacher || "", days:{}, memo:"", del:false}));
+  mw.q = ""; mwRender(); var i = $("#mwAdd"); if(i) i.focus();
+}
+function mwRenderRes(body, r){
+  var can = mwCanRes(r), L = mwRowsOf(r.no).sort(function(a,b){ return String(a.g).localeCompare(String(b.g)) || String(a.n).localeCompare(String(b.n), "ko"); });
+  var nY = 0, nN = 0, sa = 0, ca = 0, sb = 0, cb = 0;
+  L.forEach(function(x){ if(x.att === "Y") nY++; if(x.att === "N") nN++; if(x.att !== "N"){ if(x.a !== "" && x.a != null && !isNaN(+x.a)){ sa += +x.a; ca++; } if(x.b !== "" && x.b != null && !isNaN(+x.b)){ sb += +x.b; cb++; } } });
+  body.appendChild(el("div",{class:"mw-box" + (can ? "" : " lock")},[ el("b",{},["이번 주 담당: " + ((r.teachers || []).join(" · ") || "정해지지 않음")]),
+    el("span",{},[can ? "출결 · 점수 · 오답 정리를 입력할 수 있습니다 (요일 잠금 없음)" : "이 주차 담당 선생님과 원장님만 입력할 수 있습니다 · 보기 전용"]) ]));
+  body.appendChild(el("div",{class:"mw-sum", html:"<div><b>" + L.length + "명</b><small>참석 예정</small></div><div><b>" + nY + "명 · 불참 " + nN + "</b><small>참석 · 불참 (출결 표시)</small></div><div><b>" + (ca ? (sa / ca).toFixed(1) : "—") + "</b><small>1차 평균 (" + ca + "명)</small></div><div><b>" + (cb ? (sb / cb).toFixed(1) : "—") + "</b><small>2차 평균 (" + cb + "명)</small></div>"}));
+  var t = el("table",{class:"mw-t"});
+  t.appendChild(el("tr",{},[ el("th",{style:"text-align:left"},["학생"]), el("th",{},["예정"]), el("th",{},["출결"]), el("th",{},["1차"]), el("th",{},["2차"]), el("th",{},["오답 정리"]), el("th",{style:"text-align:left"},["일정 메모 (참석자 명단에서)"]), el("th",{style:"text-align:left"},["출결 특이사항"]) ]));
+  L.forEach(function(x){
+    var d = x.days || {}, off = x.att === "N";
+    function sc(k){
+      if(off) return el("span",{},["—"]);
+      var v = x[k] == null ? "" : String(x[k]);
+      if(!can) return el("b",{},[v || "—"]);
+      var i = el("input",{class:"mw-in" + (x.att === "Y" && v === "" ? " w" : ""), type:"text", inputmode:"decimal", value:v, placeholder:"점수"});
+      i.addEventListener("change", function(){ var n = i.value.trim(); if(n !== "" && (isNaN(+n) || +n < 0 || +n > 100)){ toast("0~100 사이 숫자로 적어 주세요"); i.value = v; return; } var p = {}; p[k] = n === "" ? "" : +n; if(n !== "" && !x.att) p.att = "Y"; mwPatch(r.no, x.id, mwStamp(p, true)); });
+      i.addEventListener("keydown", function(e){ if(e.key === "Enter"){ e.preventDefault(); var all = [].slice.call(document.querySelectorAll("#mwBody .mw-in")), j = all.indexOf(i); if(all[j + 1]) all[j + 1].focus(); else i.blur(); } });
+      return i;
+    }
+    var an = el("input",{class:"mw-memo", type:"text", value:x.an || "", disabled: can ? null : "disabled"});
+    an.addEventListener("change", function(){ mwPatch(r.no, x.id, mwStamp({an:an.value.trim()}, true)); });
+    t.appendChild(el("tr",{},[
+      el("td",{class:"l"},[ el("b",{},[x.n]), el("small",{},[[x.sc, x.g].filter(Boolean).join(" ") + (x.t ? " · " + x.t : "")]) ]),
+      el("td",{style:"white-space:nowrap"},[ d.sat ? mwChip("토", true, "", false) : null, d.sun ? mwChip("일", true, "", false) : null, d.oth ? mwChip("다른 날", true, "oth", false) : null, (!d.sat && !d.sun && !d.oth) ? mwChip("미정", false, "", false) : null ]),
+      el("td",{style:"white-space:nowrap"},[ mwChip("참석", x.att === "Y", "", can, function(){ mwPatch(r.no, x.id, mwStamp({att: x.att === "Y" ? "" : "Y"}, true)); mwRender(); }), mwChip("불참", off, "no", can, function(){ mwPatch(r.no, x.id, mwStamp({att: off ? "" : "N"}, true)); mwRender(); }) ]),
+      el("td",{},[ sc("a") ]), el("td",{},[ sc("b") ]),
+      el("td",{style:"white-space:nowrap"},[ off ? el("span",{},["—"]) : mwChip("완료", x.od === "done", "g", can, function(){ mwPatch(r.no, x.id, mwStamp({od: x.od === "done" ? "" : "done"}, true)); mwRender(); }), off ? null : mwChip("진행 중", x.od === "ing", "", can, function(){ mwPatch(r.no, x.id, mwStamp({od: x.od === "ing" ? "" : "ing"}, true)); mwRender(); }) ]),
+      el("td",{class:"mw-ro"},[x.memo || ""]), el("td",{class:"l"},[ an ])
+    ]));
+  });
+  if(!L.length) t.appendChild(el("tr",{},[ el("td",{colspan:"8", class:"mw-ro", style:"text-align:center;padding:18px"},["[일정 · 참석]에 학생을 넣으면 여기에 자동으로 생깁니다"]) ]));
+  body.appendChild(t);
+  body.appendChild(el("div",{class:"mw-note", html:"· 점수는 칸을 벗어나면 저장됩니다. Enter 로 다음 칸으로 넘어갑니다.<br>· 불참으로 표시하면 점수 칸이 닫히고, 그 주차는 주간보고서 진행 회차에서 빠집니다. 나중에 응시하면 참석으로 바꾸고 점수를 넣어 주세요.<br>· 일정 메모와 출결 특이사항은 학부모 발송본에는 나오지 않습니다."}));
+}
+function mwRenderSet(body){
+  var rs = mwRounds(), names = Object.keys((state.settings && state.settings.teacherEmails) || {}).sort(function(a,b){ return a.localeCompare(b, "ko"); });
+  var t = el("table",{class:"mw-t"});
+  t.appendChild(el("tr",{},[ el("th",{},["주차"]), el("th",{},["토요일 날짜"]), el("th",{},["시간"]), el("th",{style:"text-align:left"},["범위"]), el("th",{style:"text-align:left"},["담당 선생님 (점수 입력)"]), el("th",{},["작성 기한"]), el("th",{},["참석"]), el("th",{},[""]) ]));
+  function save(){ mwWriteMeta(rs.map(function(x){ return {no:x.no, start:x.start, time:x.time || "", scope:x.scope || "", teachers:x.teachers || [], label:x.label || ""}; })); }
+  rs.forEach(function(x, i){
+    var d = el("input",{class:"mw-memo", style:"width:150px;min-width:0", type:"date", value:x.start || ""}); d.addEventListener("change", function(){ if(!d.value) return; x.start = d.value; save(); mwRender(); });
+    var tm = el("input",{class:"mw-memo", style:"width:120px;min-width:0", type:"text", value:x.time || "", placeholder:"17:00~20:00"}); tm.addEventListener("change", function(){ x.time = tm.value.trim(); save(); });
+    var sp = el("input",{class:"mw-memo", type:"text", value:x.scope || "", placeholder:"중1 평면도형 · 중2 사각형의 성질"}); sp.addEventListener("change", function(){ x.scope = sp.value.trim(); save(); });
+    var tc = el("div",{style:"text-align:left"});
+    names.forEach(function(n){ var on = (x.teachers || []).indexOf(n) > -1; tc.appendChild(mwChip(n, on, "", true, function(){ x.teachers = on ? x.teachers.filter(function(v){ return v !== n; }) : (x.teachers || []).concat([n]); save(); mwRender(); })); });
+    if(!names.length) tc.appendChild(el("span",{class:"mw-ro"},["선생님 명부에 등록된 선생님이 없습니다"]));
+    var n = mwRowsOf(x.no).length;
+    t.appendChild(el("tr",{},[ el("td",{},[ el("b",{},[mwLabel(x, i)]) ]), el("td",{},[d]), el("td",{},[tm]), el("td",{},[sp]), el("td",{},[tc]), el("td",{style:"white-space:nowrap"},[cxMdw(mwDeadline(x))]), el("td",{},[n + "명"]),
+      el("td",{},[ el("button",{class:"mw-x", title:"이 회차 지우기", onclick:function(){ if(n){ toast("참석자가 있는 회차는 지울 수 없습니다"); return; } if(!confirm(mwLabel(x, i) + " 회차를 지울까요?")) return; rs.splice(i, 1); save(); mwRender(); }},["✕"]) ]) ]));
+  });
+  if(!rs.length) t.appendChild(el("tr",{},[ el("td",{colspan:"8", class:"mw-ro", style:"text-align:center;padding:18px"},["아직 회차가 없습니다"]) ]));
+  body.appendChild(t);
+  var bar = el("div",{style:"display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"});
+  bar.appendChild(el("button",{class:"btn btn-primary btn-sm", onclick:function(){
+    var last = rs[rs.length - 1], t0 = cxParse(cxToday()), sat = last ? mwAddDays(last.start, 7) : cxIso(new Date(t0.getFullYear(), t0.getMonth(), t0.getDate() + ((6 - t0.getDay() + 7) % 7)));
+    var pre = mwPre(), mx = 0; rs.forEach(function(x){ var m = String(x.no).match(/(\d+)$/); if(m && +m[1] > mx) mx = +m[1]; });
+    ((ax.mock && ax.mock.rounds) || []).forEach(function(x){ if(axIsPrefixed(x.no, pre)){ var m = String(x.no).match(/(\d+)$/); if(m && +m[1] > mx) mx = +m[1]; } });
+    rs.push({no: pre ? pre + (mx + 1) : (mx + 1), start:sat, time:last ? last.time : "17:00~20:00", scope:"", teachers:[]}); save(); mwRender();
+  }},["+ 회차 더하기"]));
+  bar.appendChild(el("button",{class:"btn btn-sm", onclick:mwImport},["구글시트 기록 가져오기"]));
+  body.appendChild(bar);
+  body.appendChild(el("div",{class:"mw-note", html:"· 작성 기한은 그 주 목요일입니다. 금 · 토 · 일에는 원장님만 참석 일정을 고칠 수 있습니다.<br>· 담당 선생님으로 고른 사람이 그 주차의 출결 · 점수 · 오답 정리를 입력합니다.<br>· [구글시트 기록 가져오기]는 지금까지 시트에서 넘어온 이번 시험대비 기록(회차 · 참석 · 1차 · 2차 점수)을 이 탭에 채웁니다. 이미 이 탭에 참석자가 있는 회차는 건드리지 않습니다."}));
+  var out = el("div",{id:"mwImpOut"}); body.appendChild(out);
+  if(mw.impMsg){ out.appendChild(el("div",{class:"mw-box warn", style:"margin-top:12px;display:block", html:mw.impMsg})); }
+}
+/* 구글시트(autodata/mockScores)에 넘어와 있는 이번 시험대비 기록을 이 탭으로 옮겨 채웁니다 */
+function mwImport(){
+  if(!isAdmin()) return;
+  var M = ax.mock, pre = mwPre(), ex = mw.exam.split("-"), y = ex[0];
+  if(!M || !Array.isArray(M.recs)){ toast("구글시트에서 넘어온 기록이 없습니다"); return; }
+  var lo = /기말$/.test(mw.exam) ? (ex[1] === "2" ? y + "-11-01" : y + "-06-01") : (ex[1] === "2" ? y + "-08-20" : y + "-03-20");
+  var SR = (M.rounds || []).filter(function(x){ return x && x.start && axIsPrefixed(x.no, pre) && x.start >= lo && x.start.slice(0, 4) === y; });
+  if(!SR.length){ toast("이번 시험대비 회차를 시트 기록에서 찾지 못했습니다"); return; }
+  /* 가져오기 전 : 학생별 8칸 값을 적어 둡니다 (가져온 뒤 같은지 비교) */
+  var before = {}; (state.students || []).forEach(function(s){ if(examKey(s.meta) === mw.exam || axExamTitle(s.meta).indexOf(cxExamLabel(mw.exam)) === 0) before[s.id] = JSON.stringify(mwSlotSig(s)); });
+  var rs = mwRounds(), nR = 0, nS = 0, skip = 0, jobs = [];
+  SR.forEach(function(sr){
+    var mine = mwRound(sr.no);
+    if(!mine){ rs.push({no:sr.no, start:sr.start, time:"17:00~20:00", scope:"", teachers:[], label:sr.label || ""}); nR++; }
+    if(mwRowsOf(sr.no).length){ skip++; return; }
+    var by = {};
+    M.recs.forEach(function(c){
+      if(String(c.r) !== String(sr.no) || !c.n) return;
+      var k = axNormName(c.n) + "|" + (c.g || "") + "|" + cxNormSchool(c.sc), o = by[k] = by[k] || {n:c.n, sc:c.sc || "", g:c.g || "", t:"", days:{}, memo:"", att:"Y", a:"", b:"", del:false, src:"sheet"};
+      if(c.a != null) o.a = c.a; if(c.b != null) o.b = c.b; o.d = c.d || sr.start;
+      var wd = c.d ? cxParse(c.d).getDay() : 6;
+      if(c.d === sr.start || wd === 6) o.days.sat = true; else if(c.d === mwAddDays(sr.start, 1) || wd === 0) o.days.sun = true; else { o.days.oth = true; o.memo = mwMd(c.d) + " 응시"; }
+    });
+    var ro = ensureRoster();
+    Object.keys(by).forEach(function(k){ var o = by[k], hit = ro.filter(function(s){ return s && axNormName(s.name) === axNormName(o.n) && (!o.g || !s.grade || s.grade === o.g); })[0]; if(hit){ o.t = hit.teacher || ""; if(!o.sc) o.sc = hit.school || ""; } jobs.push([sr.no, cxNewId("mw"), mwStamp(o)]); nS++; });
+  });
+  mwWriteMeta(rs.map(function(x){ return {no:x.no, start:x.start, time:x.time || "", scope:x.scope || "", teachers:x.teachers || [], label:x.label || ""}; }));
+  jobs.reduce(function(p, j){ return p.then(function(){ return mwPatch(j[0], j[1], j[2]); }); }, Promise.resolve()).then(function(){
+    var diff = [], same = 0;
+    Object.keys(before).forEach(function(id){ var s = (state.students || []).filter(function(x){ return x.id === id; })[0]; if(!s) return; if(JSON.stringify(mwSlotSig(s)) === before[id]) same++; else diff.push(studentLabel(s)); });
+    mw.impMsg = "<b>가져오기 결과</b> · 새로 만든 회차 " + nR + "개 · 채운 학생 줄 " + nS + "개" + (skip ? " · 이미 참석자가 있어 건너뛴 회차 " + skip + "개" : "")
+      + "<br><b>주간보고서 비교</b> · 모의고사 칸이 전과 같은 리포트 " + same + "건 · 달라진 리포트 " + diff.length + "건" + (diff.length ? "<br>달라진 리포트: " + diff.slice(0, 30).map(escapeHtml).join(", ") + (diff.length > 30 ? " 외" : "") : " → 숫자가 그대로입니다");
+    mwRender(); toast("구글시트 기록을 가져왔습니다");
+  });
+}
+function mwSlotSig(s){ var o = axMockSlots(s), out = {}; Object.keys(o).sort().forEach(function(k){ out[k] = o[k].score; }); return out; }
+
+/* 왼쪽 메뉴에 [주말 모의고사] 버튼을 붙입니다 */
+var mwOldSide = axRenderSide;
+axRenderSide = function(){
+  mwOldSide();
+  var box = $("#axSide"); if(!box || (!isAuthorized() && !isOffline())) return;
+  if(!mw.loaded && !mw.unsub) mwSubscribe();
+  var tools = box.querySelector(".ax-side-tools") || box;
+  var b = el("button",{class:"ax-link", style:"font-weight:700", onclick:mwOpen},["📝 주말 모의고사"]);
+  tools.insertBefore(b, tools.firstChild);
+};
+
+var mwOldUnsub = axUnsubscribe;
+axUnsubscribe = function(){ mwOldUnsub(); mwUnsub(); mw.loaded = false; };
+
+/* 휴회 일자 지정 창 */
+function axPauseDialog(s){
+  var old = document.getElementById("pauseVeil"); if(old) old.remove();
+  var from = el("input",{class:"mw-memo", style:"width:190px;min-width:0", type:"date", value:s.meta.pausedAt || cxToday()});
+  var to = el("input",{class:"mw-memo", style:"width:190px;min-width:0", type:"date", value:s.meta.pausedTo || ""});
+  function close(){ v.remove(); }
+  var v = el("div",{class:"modal-veil open", id:"pauseVeil"},[ el("div",{class:"modal", style:"max-width:420px;padding:18px 20px"},[
+    el("b",{style:"font-size:16px;display:block;margin-bottom:12px"},[studentLabel(s) + " · 휴회 표시"]),
+    el("div",{style:"font-size:13px;margin-bottom:4px"},["휴회 시작일"]), from,
+    el("div",{style:"font-size:13px;margin:12px 0 4px"},["복귀 예정일 (선택)"]), to,
+    el("div",{style:"font-size:12px;opacity:.7;margin-top:12px;line-height:1.6"},["리포트는 지워지지 않고 그대로 남습니다. [휴회 해제]로 풀 수 있습니다."]),
+    el("div",{style:"display:flex;gap:8px;justify-content:flex-end;margin-top:14px"},[
+      el("button",{class:"btn btn-sm", onclick:close},["취소"]),
+      s.meta.paused ? el("button",{class:"btn btn-sm", onclick:function(){ s.meta.paused = false; delete s.meta.pausedAt; delete s.meta.pausedTo; markDirty(s); close(); renderAll(); toast(studentLabel(s) + " · 휴회 표시를 풀었습니다"); }},["휴회 해제"]) : null,
+      el("button",{class:"btn btn-primary btn-sm", onclick:function(){
+        if(!from.value){ toast("휴회 시작일을 골라 주세요"); return; }
+        if(to.value && to.value < from.value){ toast("복귀 예정일이 시작일보다 빠릅니다"); return; }
+        s.meta.paused = true; s.meta.pausedAt = from.value; if(to.value) s.meta.pausedTo = to.value; else delete s.meta.pausedTo;
+        markDirty(s); close(); renderAll(); toast(studentLabel(s) + " · 휴회 중으로 표시했습니다");
+      }},[s.meta.paused ? "날짜 고치기" : "휴회로 표시"]) ]) ]) ]);
+  mwEnsureDom(); document.body.appendChild(v);
+}
 
 /* 페이지가 이미 로드된 뒤에 스크립트가 실행되는 환경에서도 반드시 시작되도록 합니다 */
 if(document.readyState === "loading") document.addEventListener("DOMContentLoaded", function(){ bootstrap(); hubOpenFromHash(); });
